@@ -1,0 +1,188 @@
+pipeline {
+
+    agent {
+        
+        docker {
+            image 'alpine:3.23.0'
+            args '-u root -v /var/run/docker.sock:/var/run/docker.sock'
+        }
+
+    }
+
+    environment {
+        APPLICATION_NAME    =   '' // Informe o nome da aplicação
+        STAKEHOLDERS        =   '' // Informe o email dos Stakeholders separados por vírgulas(x,y)
+    }
+
+    stages {
+
+        stage('Install Packages') {
+            steps {
+                sh '''
+                  apk add --no-cache \
+                  docker-cli \
+                  curl
+                '''
+            }
+        }
+
+        stage('Install Trivy and Template for reporting') {
+            steps {
+                // ---- This is a oficial script ---- // 
+                // ----https://trivy.dev/docs/latest/getting-started/installation/ ---- //
+                sh '''
+                curl -sfL https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh | sh -s -- -b /usr/local/bin v0.68.2
+                '''
+            }
+        }
+
+        stage('SAST - Scan project with Trivy') {
+            steps {
+                script {
+
+                    def status = sh (
+                        script: '''
+                                trivy fs \
+                                --scanners vuln,secret,config \
+                                --severity HIGH,CRITICAL \
+                                --exit-code 1 \
+                              .
+                            ''',
+                            returnStatus: true
+                    )
+
+                    if (status == 1) {
+                        
+                        echo "Falhas encontradas... Gerando arquivo .html..."
+                        def trivy = sh (
+                            script: '''
+                                    trivy fs \
+                                    --scanners vuln,secret,config \
+                                    --severity HIGH,CRITICAL \
+                                    --ignore-unfixed \
+                                    --format template \
+                                    --template "@trivy/templates/html.tpl" \
+                                    --output report.html \
+                                    .
+                                ''',
+                                returnStatus: true
+                        )
+
+                        env.ENVIAR = 'true'
+                        archiveArtifacts artifacts: 'report.html', fingerprint: true                       
+                    }
+
+                    else {
+
+                        env.ENVIAR = 'false'
+                        echo "Não foram encontrados problemas..."
+
+                    }
+
+                }
+
+            }
+        }
+
+        stage('Send to report for team') {
+
+            when {
+                expression {
+                    env.ENVIAR == 'true'
+                }
+            }
+
+            steps {
+
+                withCredentials([
+                    string(credentialsId: 'api-key-mailgun', variable: 'API_KEY_MAILGUN'),
+                    string(credentialsId: 'domain-mailgun', variable: 'DOMAIN_MAILGUN')
+                ]) {
+
+                    script {
+
+                        sh """
+                            curl -s --user 'api:${API_KEY_MAILGUN}' \
+                            https://api.mailgun.net/v3/${DOMAIN_MAILGUN}/messages \
+                            -F from='Jenkins Pipeline <postmaster@${DOMAIN_MAILGUN}>' \
+                            -F to='${env.STAKEHOLDERS}' \
+                            -F subject='🚨 Atenção: Vulnerabilidades Encontradas na Pipeline' \
+                            -F html=@report.html
+                        """
+
+                        echo "Email enviado via MailGun..."
+
+                    }
+
+                }
+
+            }
+        }
+
+        stage('Continue?') {
+
+            when {
+                expression {
+                    env.ENVIAR == 'true'
+                }
+            }
+
+            steps {
+
+                script {
+                    timeout(time: 1, unit: 'HOURS') {
+                        input message: "Vulnerabilidade foram encontradas, o relatório foi enviado. Vamos seguir com o Build e Push da imagem?",
+                        ok: "Sim, prosseguir com a pipeline"
+                    }
+                }
+
+            }
+
+        }
+
+        stage('Build image') {
+            
+            steps {
+                
+                withCredentials([    
+                    usernamePassword(credentialsId: 'docker-hub-login', usernameVariable: 'DOCKER_USERNAME', passwordVariable: 'DOCKER_PASSWORD')                  
+                ]) {
+
+                    script {
+                        def APPLICATION_VERSION = "${currentBuild.number}"
+                        env.IMAGE_NAME = "${DOCKER_USERNAME}/${env.APPLICATION_NAME}:${APPLICATION_VERSION}"
+
+                        sh """
+                            docker build -t ${IMAGE_NAME} .
+                        """
+
+                    }
+
+                }
+
+            }
+
+        }
+
+        stage('Push image') {
+
+            steps {
+
+                withCredentials([
+                    usernamePassword(credentialsId: 'docker-hub-login', passwordVariable: 'DOCKER_PASSWORD', usernameVariable: 'DOCKER_USERNAME')
+                ]) {
+
+                    script {
+                        sh """
+                            docker login -u ${DOCKER_USERNAME} --password ${DOCKER_PASSWORD}
+                            docker push ${env.IMAGE_NAME}
+                        """
+                    }
+
+                }
+            }
+        }
+
+    }
+
+}
