@@ -3,8 +3,8 @@ pipeline {
     agent {
         
         docker {
-            image 'alpine:3.23.0'
-            args '-u root -v /var/run/docker.sock:/var/run/docker.sock'
+            image 'paulofabianoo/dind-cd:latest'
+            args '--rm --privileged'
         }
 
     }
@@ -15,26 +15,6 @@ pipeline {
     }
 
     stages {
-
-        stage('Install Packages') {
-            steps {
-                sh '''
-                  apk add --no-cache \
-                  docker-cli \
-                  curl
-                '''
-            }
-        }
-
-        stage('Install Trivy and Template for reporting') {
-            steps {
-                // ---- This is a oficial script ---- // 
-                // ----https://trivy.dev/docs/latest/getting-started/installation/ ---- //
-                sh '''
-                curl -sfL https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh | sh -s -- -b /usr/local/bin v0.68.2
-                '''
-            }
-        }
 
         stage('SAST - Scan project with Trivy') {
             steps {
